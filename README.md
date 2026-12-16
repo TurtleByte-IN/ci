@@ -228,9 +228,7 @@ a second job would wait for a second runner.
 ## Versions
 
 Call it at `@v1`. A change that a caller would notice gets a new number; `v1` moves only for
-changes that keep every caller working, and only after the change ran in a real project. This
-page describes `main`: a caller that needs an input `v1` does not have yet pins the commit of
-`main` that has it, in full, until `v1` has moved.
+changes that keep every caller working, and only after the change ran in a real project.
 
 The infrastructure repository's `docs/moving-a-project.md` describes the whole shape of a
 project's CI: which jobs, on which runners, and the rules they keep.
