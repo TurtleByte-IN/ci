@@ -51,6 +51,32 @@ jobs:
 
 The job's output `image` is the image that was deployed, with its tag.
 
+## A scheduled task
+
+A task that runs on a schedule and answers nothing (an app of kind `cronjob/scheduled-task`) is
+deployed with the same call. Leave out `start-check-path` and `check-url`: there is nothing to
+ask. The pipeline sees from OpenRiti's picture that the app is a `CronJob` and not a
+`Deployment`, and is done when the `CronJob` names the new image. The task's next run uses it; a
+run that is already going finishes on the old image.
+
+A task that runs the same image as another app is a second job with the same `project` and
+`image` and its own `workload-file`. Give it `needs:` on the first job: the image is then
+already in the registry, and the second job skips the build.
+
+```yaml
+  deploy-backup:
+    needs: deploy
+    uses: TurtleByte-IN/ci/.github/workflows/deploy.yml@v1
+    with:
+      project: avacend
+      image: sorting-360
+      workload-file: deploy/sorting-360-backup.workload.json
+      environment: production
+    secrets:
+      registry-password: ${{ secrets.REGISTRY_PASSWORD }}
+      openriti-client-secret: ${{ secrets.OPENRITI_CI_CLIENT_SECRET }}
+```
+
 ## What it does
 
 1. **Builds the image** for the server's processor (Arm), tagged with the first twelve
@@ -63,12 +89,14 @@ The job's output `image` is the image that was deployed, with its tag.
    `start-check-path`, the image is also started without any extra right and within its limits,
    and must answer. A binary that carries a file capability does not start that way. An image
    that fails here never reaches the registry.
-4. **Skips the build on a re-run** of a commit whose image is already in the registry.
+4. **Skips the build on a re-run** of a commit whose image is already in the registry, and in a
+   second job that deploys the same image.
 5. **Tells OpenRiti** to run that image, with the workload file as it is in the commit.
-6. **Waits for the rollout:** every copy on the new image and ready, no old copy left.
+6. **Waits for the rollout:** every copy on the new image and ready, no old copy left. For a
+   scheduled task: its `CronJob` names the new image.
 
-One deploy of an app runs at a time. A second waits and is not cancelled, so the newest commit
-always ends up live.
+One deploy of an app runs at a time; the app is the one its workload file names. A second
+waits and is not cancelled, so the newest commit always ends up live.
 
 It runs on the runner on our server, `[self-hosted, linux, x64, turtlebyte]`, and takes one job:
 a second job would wait for a second runner.

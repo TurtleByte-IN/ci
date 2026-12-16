@@ -79,9 +79,12 @@ jobs:
     runs-on: [self-hosted, linux, x64, turtlebyte]
     timeout-minutes: 20
     # One deploy of an app at a time. A second one waits; it is not cancelled,
-    # so the newest commit always ends up live.
+    # so the newest commit always ends up live. The app is named by its
+    # workload file, not by its image: two apps that run the same image (an
+    # app and its scheduled task) each wait in their own line. In one line, a
+    # third deploy would cancel the second while it waits.
     concurrency:
-      group: deploy-${{ inputs.project }}-${{ inputs.image }}-${{ inputs.environment }}
+      group: deploy-${{ inputs.project }}-${{ inputs.workload-file }}-${{ inputs.environment }}
       cancel-in-progress: false
     outputs:
       image: ${{ steps.build.outputs.image }}
@@ -162,7 +165,9 @@ jobs:
               echo "The container stopped:"; docker logs "$name"; exit 1
             fi
             if body=$(curl -sf -m 5 "http://$at$CHECK_PATH"); then
-              if printf '%s' "$body" | grep -qF -- "$CHECK_TEXT"; then
+              # No text asked for: any successful answer counts, an empty one
+              # too (grep finds nothing in an answer without a line).
+              if [ -z "$CHECK_TEXT" ] || printf '%s' "$body" | grep -qF -- "$CHECK_TEXT"; then
                 echo "the image starts and answers on $port$CHECK_PATH${CHECK_TEXT:+ with \"$CHECK_TEXT\"}"; exit 0
               fi
               echo "$CHECK_PATH answers, but without \"$CHECK_TEXT\""; exit 1
@@ -217,21 +222,29 @@ jobs:
           name=$(jq -r .metadata.name "$WORKLOAD_FILE")
           namespace=$(jq -r .metadata.namespace "$WORKLOAD_FILE")
           url="$api/namespaces/$namespace/releasebindings/$name-$ENVIRONMENT/k8sresources/tree"
-          # OpenRiti's own picture of the app: done when every copy runs the
-          # new image, is ready, and no old copy is left.
+          # OpenRiti's own picture of the app. An app that stays up is a
+          # Deployment: done when every copy runs the new image, is ready,
+          # and no old copy is left. A scheduled task is a CronJob and no
+          # Deployment, and nothing of it runs between two runs: done when
+          # the CronJob names the new image, so its next run uses it.
           for i in $(seq 1 200); do
             state=$(curl -sf -H "Authorization: Bearer $token" "$url" | jq -r --arg image "$IMAGE" '
-              [.. | objects | select(.kind? == "Deployment" and (.object.spec? != null)) | .object] | first
-              | if . == null then "no Deployment yet"
-                elif .spec.template.spec.containers[0].image != $image then "still on \(.spec.template.spec.containers[0].image)"
-                elif (.status.observedGeneration // 0) < .metadata.generation then "rollout not started"
-                elif (.status.updatedReplicas // 0) < .spec.replicas then "\(.status.updatedReplicas // 0) of \(.spec.replicas) copies on the new build"
-                elif (.status.replicas // 0) > (.status.updatedReplicas // 0) then "old copies still running"
-                elif (.status.availableReplicas // 0) < .spec.replicas then "\(.status.availableReplicas // 0) of \(.spec.replicas) copies ready"
-                else "rolled out" end' 2>/dev/null) || state="OpenRiti did not answer"
+              def made($kind): [.. | objects | select(.kind? == $kind and (.object.spec? != null)) | .object] | first;
+              made("Deployment") as $deployment | made("CronJob") as $task
+              | if $deployment != null then $deployment
+                | if .spec.template.spec.containers[0].image != $image then "still on \(.spec.template.spec.containers[0].image)"
+                  elif (.status.observedGeneration // 0) < .metadata.generation then "rollout not started"
+                  elif (.status.updatedReplicas // 0) < .spec.replicas then "\(.status.updatedReplicas // 0) of \(.spec.replicas) copies on the new build"
+                  elif (.status.replicas // 0) > (.status.updatedReplicas // 0) then "old copies still running"
+                  elif (.status.availableReplicas // 0) < .spec.replicas then "\(.status.availableReplicas // 0) of \(.spec.replicas) copies ready"
+                  else "rolled out" end
+                elif $task != null then $task.spec.jobTemplate.spec.template.spec.containers[0].image
+                | if . != $image then "still on \(.)"
+                  else "scheduled task set to the new build; its next run uses it" end
+                else "no Deployment or CronJob yet" end' 2>/dev/null) || state="OpenRiti did not answer"
             [ "$state" = "${last:-}" ] || echo "$name: $state"
             last=$state
-            [ "$state" = "rolled out" ] && exit 0
+            case "$state" in "rolled out"|"scheduled task set to the new build"*) exit 0 ;; esac
             sleep 3
           done
           echo "$name did not roll out $IMAGE within ten minutes"; exit 1
@@ -243,7 +256,7 @@ jobs:
           CHECK_TEXT: ${{ inputs.check-text }}
         run: |
           for i in $(seq 1 60); do
-            if body=$(curl -sf -m 10 "$CHECK_URL") && printf '%s' "$body" | grep -qF -- "$CHECK_TEXT"; then
+            if body=$(curl -sf -m 10 "$CHECK_URL") && { [ -z "$CHECK_TEXT" ] || printf '%s' "$body" | grep -qF -- "$CHECK_TEXT"; }; then
               echo "$CHECK_URL answers${CHECK_TEXT:+ with \"$CHECK_TEXT\"}"; exit 0
             fi
             sleep 5
