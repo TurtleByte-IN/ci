@@ -1,0 +1,184 @@
+# The deploy pipeline every project calls: build the app's image, put it in
+# our registry, tell OpenRiti to run it, and wait until it has rolled out.
+# README.md shows how a project calls it.
+#
+# It is one job, because a second job would wait for a second runner. It runs
+# on the runner that sits on our server: the image must be built for the
+# server's processor (Arm), and from there the registry is reached without
+# leaving the server.
+name: Deploy
+
+on:
+  workflow_call:
+    inputs:
+      project:
+        description: "The project's name in OpenRiti, for example `avacend`. Its CI signs in as `ci-<project>`."
+        required: true
+        type: string
+      image:
+        description: "The image's name under the project, for example `sorting-360`. It is stored as registry.turtlebyte.in/<project>/<image>."
+        required: true
+        type: string
+      workload-file:
+        description: "The file in the calling repository that says what the app runs, for example `deploy/sorting-360.workload.json`."
+        required: true
+        type: string
+      environment:
+        description: "Where a new release lands first: `staging`, or `production` for a project on the pipeline `production-only`."
+        required: true
+        type: string
+      context:
+        description: "The folder the image is built from."
+        type: string
+        default: "."
+      dockerfile:
+        description: "The Dockerfile, when it is not `Dockerfile` in the context folder."
+        type: string
+        default: ""
+      check-url:
+        description: "An address of the app. When set, the job also waits until it answers."
+        type: string
+        default: ""
+      check-text:
+        description: "Text the answer from check-url must contain, for example the commit. Left empty, any successful answer counts."
+        type: string
+        default: ""
+    secrets:
+      registry-password:
+        description: "The project's registry password."
+        required: true
+      openriti-client-secret:
+        description: "The secret of the project's CI sign-in in OpenRiti."
+        required: true
+    outputs:
+      image:
+        description: "The image that was deployed, with its tag."
+        value: ${{ jobs.deploy.outputs.image }}
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: [self-hosted, linux, x64, turtlebyte]
+    timeout-minutes: 20
+    # One deploy of an app at a time. A second one waits; it is not cancelled,
+    # so the newest commit always ends up live.
+    concurrency:
+      group: deploy-${{ inputs.project }}-${{ inputs.image }}-${{ inputs.environment }}
+      cancel-in-progress: false
+    outputs:
+      image: ${{ steps.build.outputs.image }}
+    env:
+      REGISTRY: registry.turtlebyte.in
+      SIGN_IN: ci-${{ inputs.project }}
+      WORKLOAD_FILE: ${{ inputs.workload-file }}
+      ENVIRONMENT: ${{ inputs.environment }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Build the image and put it in the registry
+        id: build
+        env:
+          REGISTRY_PASSWORD: ${{ secrets.registry-password }}
+          NAME: ${{ inputs.project }}/${{ inputs.image }}
+          CONTEXT: ${{ inputs.context }}
+          DOCKERFILE: ${{ inputs.dockerfile }}
+        run: |
+          set -eu
+          image="$REGISTRY/$NAME:$(echo "$GITHUB_SHA" | cut -c1-12)"
+          echo "$REGISTRY_PASSWORD" | docker login "$REGISTRY" -u "$SIGN_IN" --password-stdin
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "IMAGE=$image" >> "$GITHUB_ENV"
+
+          # The same commit again (a re-run): the image is already there.
+          if docker manifest inspect "$image" >/dev/null 2>&1; then
+            echo "$image is already in the registry"
+            exit 0
+          fi
+
+          # A runner starts with an empty Docker, so the layers of the last
+          # build are kept in the registry beside the image, under the tag
+          # `build-cache`. Only what changed since then is built again.
+          cache="$REGISTRY/$NAME:build-cache"
+          docker buildx build --platform linux/arm64 \
+            --build-arg "BUILD=$GITHUB_SHA" \
+            --cache-from "type=registry,ref=$cache" \
+            --cache-to "type=registry,ref=$cache,mode=max,image-manifest=true,oci-mediatypes=true" \
+            ${DOCKERFILE:+--file "$DOCKERFILE"} \
+            --tag "$image" --push "$CONTEXT"
+
+      - name: Tell OpenRiti what to run
+        env:
+          OPENRITI_CLIENT_SECRET: ${{ secrets.openriti-client-secret }}
+        run: |
+          set -eu
+          api=https://openriti-api.turtlebyte.in/api/v1
+          token=$(curl -sf -X POST https://openriti-login.turtlebyte.in/oauth2/token \
+            --data-urlencode grant_type=client_credentials \
+            --data-urlencode "client_id=$SIGN_IN" \
+            --data-urlencode "client_secret=$OPENRITI_CLIENT_SECRET" | jq -r .access_token)
+          echo "::add-mask::$token"
+
+          jq --arg image "$IMAGE" 'del(.apiVersion, .kind) | .spec.container.image = $image' "$WORKLOAD_FILE" > "$RUNNER_TEMP/workload.json"
+          name=$(jq -r .metadata.name "$RUNNER_TEMP/workload.json")
+          namespace=$(jq -r .metadata.namespace "$RUNNER_TEMP/workload.json")
+
+          # A new app is created, an existing one replaced.
+          code=$(curl -s -o "$RUNNER_TEMP/response.json" -w '%{http_code}' -X POST "$api/namespaces/$namespace/workloads" \
+            -H "Authorization: Bearer $token" -H "Content-Type: application/json" --data @"$RUNNER_TEMP/workload.json")
+          if [ "$code" = 409 ]; then
+            code=$(curl -s -o "$RUNNER_TEMP/response.json" -w '%{http_code}' -X PUT "$api/namespaces/$namespace/workloads/$name" \
+              -H "Authorization: Bearer $token" -H "Content-Type: application/json" --data @"$RUNNER_TEMP/workload.json")
+          fi
+          case "$code" in
+            200|201) echo "OpenRiti accepted $IMAGE for $name" ;;
+            *) echo "OpenRiti refused it ($code):"; cat "$RUNNER_TEMP/response.json"; exit 1 ;;
+          esac
+
+      - name: Wait until the new build has rolled out
+        env:
+          OPENRITI_CLIENT_SECRET: ${{ secrets.openriti-client-secret }}
+        run: |
+          set -eu
+          api=https://openriti-api.turtlebyte.in/api/v1
+          token=$(curl -sf -X POST https://openriti-login.turtlebyte.in/oauth2/token \
+            --data-urlencode grant_type=client_credentials \
+            --data-urlencode "client_id=$SIGN_IN" \
+            --data-urlencode "client_secret=$OPENRITI_CLIENT_SECRET" | jq -r .access_token)
+          echo "::add-mask::$token"
+          name=$(jq -r .metadata.name "$WORKLOAD_FILE")
+          namespace=$(jq -r .metadata.namespace "$WORKLOAD_FILE")
+          url="$api/namespaces/$namespace/releasebindings/$name-$ENVIRONMENT/k8sresources/tree"
+          # OpenRiti's own picture of the app: done when every copy runs the
+          # new image, is ready, and no old copy is left.
+          for i in $(seq 1 200); do
+            state=$(curl -sf -H "Authorization: Bearer $token" "$url" | jq -r --arg image "$IMAGE" '
+              [.. | objects | select(.kind? == "Deployment" and (.object.spec? != null)) | .object] | first
+              | if . == null then "no Deployment yet"
+                elif .spec.template.spec.containers[0].image != $image then "still on \(.spec.template.spec.containers[0].image)"
+                elif (.status.observedGeneration // 0) < .metadata.generation then "rollout not started"
+                elif (.status.updatedReplicas // 0) < .spec.replicas then "\(.status.updatedReplicas // 0) of \(.spec.replicas) copies on the new build"
+                elif (.status.replicas // 0) > (.status.updatedReplicas // 0) then "old copies still running"
+                elif (.status.availableReplicas // 0) < .spec.replicas then "\(.status.availableReplicas // 0) of \(.spec.replicas) copies ready"
+                else "rolled out" end' 2>/dev/null) || state="OpenRiti did not answer"
+            [ "$state" = "${last:-}" ] || echo "$name: $state"
+            last=$state
+            [ "$state" = "rolled out" ] && exit 0
+            sleep 3
+          done
+          echo "$name did not roll out $IMAGE within ten minutes"; exit 1
+
+      - name: Wait until the app answers
+        if: inputs.check-url != ''
+        env:
+          CHECK_URL: ${{ inputs.check-url }}
+          CHECK_TEXT: ${{ inputs.check-text }}
+        run: |
+          for i in $(seq 1 60); do
+            if body=$(curl -sf -m 10 "$CHECK_URL") && printf '%s' "$body" | grep -qF -- "$CHECK_TEXT"; then
+              echo "$CHECK_URL answers${CHECK_TEXT:+ with \"$CHECK_TEXT\"}"; exit 0
+            fi
+            sleep 5
+          done
+          echo "$CHECK_URL did not answer${CHECK_TEXT:+ with \"$CHECK_TEXT\"} within five minutes"; exit 1
