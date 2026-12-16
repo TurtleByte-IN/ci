@@ -125,14 +125,14 @@ jobs:
           MAIN: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
-          github() { curl -sf -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY$1"; }
+          ask() { curl -sf -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY$1"; }
           if [ "$GITHUB_REF_TYPE" = tag ]; then
             [ -n "$VERSION" ] || VERSION=$GITHUB_REF_NAME
             if [ "$TAG_ON_MAIN" = true ]; then
-              [ -n "$MAIN" ] || MAIN=$(github "" | jq -r .default_branch)
+              [ -n "$MAIN" ] || MAIN=$(ask "" | jq -r .default_branch)
               # GitHub compares the commit with the branch: `behind` or
               # `identical` means the branch holds it.
-              status=$(github "/compare/$MAIN...$GITHUB_SHA" | jq -r .status) \
+              status=$(ask "/compare/$MAIN...$GITHUB_SHA" | jq -r .status) \
                 || { echo "GitHub did not say whether $GITHUB_SHA is on $MAIN, so the tag is not deployed. The job needs \`permissions: contents: read\`."; exit 1; }
               case "$status" in
                 behind|identical) echo "the tag $GITHUB_REF_NAME is on $MAIN" ;;
