@@ -165,7 +165,9 @@ jobs:
               echo "The container stopped:"; docker logs "$name"; exit 1
             fi
             if body=$(curl -sf -m 5 "http://$at$CHECK_PATH"); then
-              if printf '%s' "$body" | grep -qF -- "$CHECK_TEXT"; then
+              # No text asked for: any successful answer counts, an empty one
+              # too (grep finds nothing in an answer without a line).
+              if [ -z "$CHECK_TEXT" ] || printf '%s' "$body" | grep -qF -- "$CHECK_TEXT"; then
                 echo "the image starts and answers on $port$CHECK_PATH${CHECK_TEXT:+ with \"$CHECK_TEXT\"}"; exit 0
               fi
               echo "$CHECK_PATH answers, but without \"$CHECK_TEXT\""; exit 1
@@ -254,7 +256,7 @@ jobs:
           CHECK_TEXT: ${{ inputs.check-text }}
         run: |
           for i in $(seq 1 60); do
-            if body=$(curl -sf -m 10 "$CHECK_URL") && printf '%s' "$body" | grep -qF -- "$CHECK_TEXT"; then
+            if body=$(curl -sf -m 10 "$CHECK_URL") && { [ -z "$CHECK_TEXT" ] || printf '%s' "$body" | grep -qF -- "$CHECK_TEXT"; }; then
               echo "$CHECK_URL answers${CHECK_TEXT:+ with \"$CHECK_TEXT\"}"; exit 0
             fi
             sleep 5
