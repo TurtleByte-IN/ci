@@ -43,7 +43,10 @@ jobs:
 | `environment` | Where a new release lands first: `staging`, or `production` for a project on the pipeline `production-only` |
 | `context` | The folder the image is built from. `.` unless given |
 | `dockerfile` | The Dockerfile, when it is not `Dockerfile` in that folder |
-| `check-url` | An address of the app. When given, the job also waits until it answers |
+| `start-check-path` | A path the app answers without its secrets or its database, for example `/`. When given, the image is started the way the cluster starts it and must answer there before it is put in the registry |
+| `start-check-text` | Text that answer must contain, for example `${{ github.sha }}` |
+| `start-check-memory`, `start-check-cpus` | The limits for that start, as the app has them in the cluster. `256m` and `0.25` unless given |
+| `check-url` | An address of the app. When given, the job also waits, after the rollout, until it answers |
 | `check-text` | Text that answer must contain, for example `${{ github.sha }}` |
 
 The job's output `image` is the image that was deployed, with its tag.
@@ -55,9 +58,14 @@ The job's output `image` is the image that was deployed, with its tag.
 2. **Reuses the last build's layers.** A runner starts with an empty Docker, so the layers are
    kept in the registry beside the image, under the tag `build-cache`. Only what changed is built
    again. Put the lines that change least first in the Dockerfile: dependencies before source.
-3. **Skips the build on a re-run** of a commit whose image is already in the registry.
-4. **Tells OpenRiti** to run that image, with the workload file as it is in the commit.
-5. **Waits for the rollout:** every copy on the new image and ready, no old copy left.
+3. **Refuses an image the cluster would refuse.** The image's `USER` must be a number other than
+   0: the cluster runs nothing as root, and cannot tell that a name is not root. With
+   `start-check-path`, the image is also started without any extra right and within its limits,
+   and must answer. A binary that carries a file capability does not start that way. An image
+   that fails here never reaches the registry.
+4. **Skips the build on a re-run** of a commit whose image is already in the registry.
+5. **Tells OpenRiti** to run that image, with the workload file as it is in the commit.
+6. **Waits for the rollout:** every copy on the new image and ready, no old copy left.
 
 One deploy of an app runs at a time. A second waits and is not cancelled, so the newest commit
 always ends up live.
