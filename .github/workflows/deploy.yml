@@ -35,6 +35,22 @@ on:
         description: "The Dockerfile, when it is not `Dockerfile` in the context folder."
         type: string
         default: ""
+      start-check-path:
+        description: "A path the app answers without its secrets or its database, for example `/`. When set, the image is started the way the cluster starts it and must answer there before it is put in the registry. Leave empty for an app that cannot start alone."
+        type: string
+        default: ""
+      start-check-text:
+        description: "Text the answer on start-check-path must contain, for example the commit. Left empty, any successful answer counts."
+        type: string
+        default: ""
+      start-check-memory:
+        description: "The memory limit for that start, as the app has in the cluster, for example `128m`."
+        type: string
+        default: "256m"
+      start-check-cpus:
+        description: "The CPU limit for that start, for example `0.25`."
+        type: string
+        default: "0.25"
       check-url:
         description: "An address of the app. When set, the job also waits until it answers."
         type: string
@@ -77,7 +93,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - name: Build the image and put it in the registry
+      - name: Build the image
         id: build
         env:
           REGISTRY_PASSWORD: ${{ secrets.registry-password }}
@@ -91,11 +107,14 @@ jobs:
           echo "image=$image" >> "$GITHUB_OUTPUT"
           echo "IMAGE=$image" >> "$GITHUB_ENV"
 
-          # The same commit again (a re-run): the image is already there.
+          # The same commit again (a re-run): the image is already there, and
+          # it passed the checks below when it was put there.
           if docker manifest inspect "$image" >/dev/null 2>&1; then
             echo "$image is already in the registry"
+            echo "built=no" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          echo "built=yes" >> "$GITHUB_OUTPUT"
 
           # A runner starts with an empty Docker, so the layers of the last
           # build are kept in the registry beside the image, under the tag
@@ -106,7 +125,55 @@ jobs:
             --cache-from "type=registry,ref=$cache" \
             --cache-to "type=registry,ref=$cache,mode=max,image-manifest=true,oci-mediatypes=true" \
             ${DOCKERFILE:+--file "$DOCKERFILE"} \
-            --tag "$image" --push "$CONTEXT"
+            --tag "$image" --load "$CONTEXT"
+
+      # An image the cluster would refuse or that would crash there is stopped
+      # here, before it reaches the registry. The cluster runs every app
+      # without root, without any extra right (a binary that carries a file
+      # capability will not start), and within its limits.
+      - name: Start the image as the cluster does
+        if: steps.build.outputs.built == 'yes'
+        env:
+          CHECK_PATH: ${{ inputs.start-check-path }}
+          CHECK_TEXT: ${{ inputs.start-check-text }}
+          CHECK_MEMORY: ${{ inputs.start-check-memory }}
+          CHECK_CPUS: ${{ inputs.start-check-cpus }}
+        run: |
+          set -eu
+          # The cluster must see a user number that is not 0. A name such as
+          # `nginx` is refused too: it cannot tell that a name is not root.
+          user=$(docker image inspect -f '{{.Config.User}}' "$IMAGE")
+          case "${user%%:*}" in
+            ""|0) echo "The image runs as root (USER is \"$user\"). The cluster refuses it: set USER to a number other than 0 in the Dockerfile."; exit 1 ;;
+            *[!0-9]*) echo "The image's USER is the name \"$user\". The cluster refuses a name: set USER to that user's number in the Dockerfile."; exit 1 ;;
+          esac
+          echo "the image runs as user $user"
+          [ -n "$CHECK_PATH" ] || { echo "no start-check-path given: the image is not started here"; exit 0; }
+
+          port=$(jq -r '[.spec.endpoints[]?.port] | first // empty' "$WORKLOAD_FILE")
+          [ -n "$port" ] || { echo "$WORKLOAD_FILE names no endpoint port, so there is nothing to ask"; exit 1; }
+          name="start-check-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
+          docker run -d --name "$name" --cap-drop ALL --security-opt no-new-privileges \
+            --cpus "$CHECK_CPUS" --memory "$CHECK_MEMORY" -p "127.0.0.1::$port" "$IMAGE" >/dev/null
+          at=$(docker port "$name" "$port/tcp" | sed 1q)
+          for i in $(seq 1 60); do
+            if [ "$(docker inspect -f '{{.State.Running}}' "$name")" != true ]; then
+              echo "The container stopped:"; docker logs "$name"; exit 1
+            fi
+            if body=$(curl -sf -m 5 "http://$at$CHECK_PATH"); then
+              if printf '%s' "$body" | grep -qF -- "$CHECK_TEXT"; then
+                echo "the image starts and answers on $port$CHECK_PATH${CHECK_TEXT:+ with \"$CHECK_TEXT\"}"; exit 0
+              fi
+              echo "$CHECK_PATH answers, but without \"$CHECK_TEXT\""; exit 1
+            fi
+            sleep 1
+          done
+          echo "Nothing answered on $port$CHECK_PATH within a minute:"; docker logs "$name"; exit 1
+
+      - name: Put the image in the registry
+        if: steps.build.outputs.built == 'yes'
+        run: docker push "$IMAGE"
 
       - name: Tell OpenRiti what to run
         env:
