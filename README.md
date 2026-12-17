@@ -46,6 +46,7 @@ jobs:
 | `version` | The release's version, for example `v0.2.9`. Left out, it is the tag's name when the run is for a tag, and nothing otherwise. See "Releasing by tag" |
 | `tag-on-main` | `true` unless given: a run for a tag is refused when the tag's commit is not on the repository's default branch. `false` deploys a tag from anywhere |
 | `build-args` | Build arguments, one `NAME=value` on each line. See "Build arguments and build secrets" |
+| `build-secret-github-token` | `false` unless given. `true` hands the job's own GitHub token to the build as the secret `github_token`, for a build that installs a private GitHub package. See "Build arguments and build secrets" |
 | `timeout-minutes` | The job's time limit. `20` unless given. Raise it for an image whose build takes long when no layers are kept |
 | `start-check-path` | A path the app answers without its secrets or its database, for example `/`. When given, the image is started the way the cluster starts it and must answer there before it is put in the registry |
 | `start-check-text` | Text that answer must contain, for example `${{ github.sha }}` |
@@ -157,6 +158,30 @@ RUN --mount=type=secret,id=npm_token NPM_TOKEN=$(cat /run/secrets/npm_token) npm
 
 One secret is one line, `id=value`; a value of several lines (a key file) must be stored encoded
 in one line. A secret that is empty stops the job before the build.
+
+**A private GitHub package** needs a token that reads packages. The job has one of its own, so
+none has to be stored. Grant it on the calling job and ask for it:
+
+```yaml
+jobs:
+  deploy:
+    permissions:
+      contents: read
+      packages: read
+    uses: TurtleByte-IN/ci/.github/workflows/deploy.yml@v1
+    with:
+      build-secret-github-token: true
+```
+
+```dockerfile
+RUN --mount=type=secret,id=github_token \
+    NODE_AUTH_TOKEN=$(cat /run/secrets/github_token) npm ci
+```
+
+The pipeline states no permissions of its own: its token has exactly what the calling job
+grants. A package that belongs to another repository must let this repository in, in the
+package's settings under "Manage Actions access", or the token is refused whatever the job
+grants.
 
 What a changed value does:
 
