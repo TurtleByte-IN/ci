@@ -47,6 +47,10 @@ on:
         description: "Build arguments, one `NAME=value` on each line. They are public: the build log and the image's history show them. `BUILD` and `VERSION` are the pipeline's own."
         type: string
         default: ""
+      build-secret-github-token:
+        description: "Set to true to hand the job's own GitHub token to the build as the secret `github_token`, for a build that installs a private GitHub package. The calling job must grant `packages: read`."
+        type: boolean
+        default: false
       timeout-minutes:
         description: "The job's time limit in minutes. Raise it for an image whose build without kept layers takes long."
         type: number
@@ -90,8 +94,12 @@ on:
         description: "The image that was deployed, with its tag."
         value: ${{ jobs.deploy.outputs.image }}
 
-permissions:
-  contents: read
+# No `permissions` here on purpose: the token in this job gets exactly what
+# the calling job grants. A called workflow can only take permissions away,
+# and one that asked for more than a caller grants would not start, so a
+# fixed list here would either block `packages: read` for the one build that
+# needs it or break every caller that grants less. Callers grant
+# `contents: read`, and `packages: read` only with `build-secret-github-token`.
 
 jobs:
   deploy:
@@ -160,6 +168,8 @@ jobs:
           VERSION: ${{ steps.release.outputs.version }}
           BUILD_ARGS: ${{ inputs.build-args }}
           BUILD_SECRETS: ${{ secrets.build-secrets }}
+          BUILD_SECRET_GITHUB_TOKEN: ${{ inputs.build-secret-github-token }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           args=(--build-arg "BUILD=$GITHUB_SHA")
@@ -215,6 +225,11 @@ jobs:
             printf '%s' "$value" > "$secrets/$id"
             args+=(--secret "id=$id,src=$secrets/$id")
           done <<< "$BUILD_SECRETS"
+          # The job's own token, for a build that installs a private GitHub
+          # package. BuildKit reads it from the environment; it is in no file.
+          if [ "$BUILD_SECRET_GITHUB_TOKEN" = true ]; then
+            args+=(--secret "id=github_token,env=GITHUB_TOKEN")
+          fi
 
           # A runner starts with an empty Docker, so the layers of the last
           # build are kept in the registry beside the image, under the tag
