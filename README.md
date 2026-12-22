@@ -99,16 +99,6 @@ jobs:
       openriti-client-secret: ${{ secrets.OPENRITI_CI_CLIENT_SECRET }}
 ```
 
-In a workflow that also runs the checks on every branch, the trigger is `tags: ["v*"]` beside
-`branches`, the `if` is the same, `deploy` gets `needs:` on the check jobs, and the workflow's
-`concurrency` cancels a branch's older run but never a tag's:
-
-```yaml
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
-```
-
 What the pipeline does for a tag, with no input set:
 
 - **The version is the tag's name**, as pushed (`v0.2.9`). The build gets it as the build
@@ -122,16 +112,11 @@ What the pipeline does for a tag, with no input set:
   anything is built. `tag-on-main: false` turns this off: a tag then deploys whatever commit it
   names. The job needs `permissions: contents: read` for the question.
 
-Pushing a tag deploys the commit it names, also an older one: tagging an earlier commit of the
-main branch is how a release is taken back.
+Pushing a tag deploys the commit it names, also an older one.
 
 `version` can be set by hand, in any run: it is then used instead of the tag's name. It may
 hold letters, digits, `_`, `.` and `-`. A tag whose name holds anything else (`release/1.2`)
 needs the input.
-
-`check-text: ${{ github.ref_name }}` proves from outside that the release is live, for an app
-that names its version on a public page. An app that does not has nothing to compare with: give
-it a fixed text or none.
 
 ## Build arguments and build secrets
 
@@ -189,8 +174,7 @@ What a changed value does:
   build arguments are part of the image's name (see "What it does"), and a Dockerfile step that
   uses the argument is not taken from the kept layers.
 - **A changed build secret is not noticed.** Its value is in no name and no layer, so the same
-  commit is not built again and a kept layer is reused. To make a new secret count, change a
-  build argument that the step using the secret also uses.
+  commit is not built again and a kept layer is reused.
 
 A value that changes without a commit (a variable of the repository) reaches the app on the next
 run of the workflow, not by itself.
@@ -198,14 +182,14 @@ run of the workflow, not by itself.
 ## A scheduled task
 
 A task that runs on a schedule and answers nothing (an app of kind `cronjob/scheduled-task`) is
-deployed with the same call. Leave out `start-check-path` and `check-url`: there is nothing to
+deployed with the same call, without `start-check-path` and `check-url`: there is nothing to
 ask. The pipeline sees from OpenRiti's picture that the app is a `CronJob` and not a
 `Deployment`, and is done when the `CronJob` names the new image. The task's next run uses it; a
 run that is already going finishes on the old image.
 
 A task that runs the same image as another app is a second job with the same `project` and
-`image` and its own `workload-file`. Give it `needs:` on the first job: the image is then
-already in the registry, and the second job skips the build.
+`image` and its own `workload-file`. With `needs:` on the first job the image is already in the
+registry, and the second job skips the build.
 
 ```yaml
   deploy-backup:
@@ -231,8 +215,7 @@ already in the registry, and the second job skips the build.
    `<image>:<version>`.
 2. **Reuses the last build's layers.** A runner starts with an empty Docker, so the layers are
    kept in the registry beside the image, under the tag `build-cache`. Only what changed is built
-   again. Put the lines that change least first in the Dockerfile: dependencies before source,
-   and an `ARG` just before the first step that uses it.
+   again.
 3. **Refuses an image the cluster would refuse.** The image's `USER` must be a number other than
    0: the cluster runs nothing as root, and cannot tell that a name is not root. With
    `start-check-path`, the image is also started without any extra right and within its limits,
@@ -252,8 +235,7 @@ a second job would wait for a second runner.
 
 ## Versions
 
-Call it at `@v1`. A change that a caller would notice gets a new number; `v1` moves only for
-changes that keep every caller working, and only after the change ran in a real project.
+Projects call it at `@v1`, a tag that has moved since it was made.
 
 The infrastructure repository's `docs/moving-a-project.md` describes the whole shape of a
-project's CI: which jobs, on which runners, and the rules they keep.
+project's CI: which jobs, on which runners.
