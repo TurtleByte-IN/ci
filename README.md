@@ -161,7 +161,8 @@ With the trigger `tags: ["v*"]` and `if: startsWith(github.ref, 'refs/tags/v')` 
 
 1. Builds the image for the server's processor (Arm) and reuses the last build's layers, kept beside
    the image as `build-cache`. The name is made from the commit, the version and the build arguments;
-   if that image is already stored, it is not built again.
+   if that image is already stored, it is not built again. Base images of Docker Hub come from Google's
+   copy (`mirror.gcr.io`) first, because Docker Hub limits the downloads of our server's address.
 2. Refuses an image whose `USER` is not a number other than 0, and one that fails the start check.
 3. Stores the image. From here on only its fingerprint counts.
 4. Tells the server, through Cloudflare's tunnel, to run exactly that fingerprint.
