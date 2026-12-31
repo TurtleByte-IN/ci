@@ -1,8 +1,18 @@
 # ci
 
-The deploy pipeline every TurtleByte project calls from its own GitHub Actions workflow. It
-builds the app's image, puts it in our registry, tells OpenRiti to run it, and waits until the
-new build has rolled out.
+The deploy pipeline every TurtleByte project calls from its own GitHub Actions workflow. There
+are two versions, because the products move one by one from the cluster to Just Dashboard:
+
+| Version | For a product that runs | Guide |
+|---|---|---|
+| `@v1` | in the cluster | [README of v1](https://github.com/TurtleByte-IN/ci/blob/v1/README.md) |
+| `@v2` | under Just Dashboard | this page |
+
+**The tag `v2` does not exist yet.** It is made after the first real deploy with this version.
+
+`v1` is a tag; nothing on the main branch changes it. A product changes to `@v2` in the same step
+in which its name is handed over. With the wrong version the new build reaches a copy that nobody
+visits: `@v2` is red then, **`@v1` can be green**.
 
 This repository is public so that repositories of more than one GitHub organisation can call
 it. It holds no secret: each calling repository passes its own.
@@ -24,99 +34,110 @@ permissions:
 
 jobs:
   deploy:
-    uses: TurtleByte-IN/ci/.github/workflows/deploy.yml@v1
+    permissions:
+      contents: read
+      packages: write
+    uses: TurtleByte-IN/ci/.github/workflows/deploy.yml@v2
     with:
-      project: avacend
-      image: sorting-360
-      workload-file: deploy/sorting-360.workload.json
-      environment: production
+      project: gommit
+      image: site
+      stack: gommit-site
+      dockerfile: services/site/Dockerfile
+      start-check-path: /
+      start-check-port: 8080
+      check-url: https://gommit.app/
+      check-text: ${{ github.sha }}
     secrets:
-      registry-password: ${{ secrets.REGISTRY_PASSWORD }}
-      openriti-client-secret: ${{ secrets.OPENRITI_CI_CLIENT_SECRET }}
+      deploy-key: ${{ secrets.DEPLOY_KEY_SITE }}
+      deploy-access-id: ${{ secrets.DEPLOY_ACCESS_ID }}
+      deploy-access-secret: ${{ secrets.DEPLOY_ACCESS_SECRET }}
 ```
 
 | Input | What it is |
 |---|---|
-| `project` | The project's name in OpenRiti. Its CI signs in as `ci-<project>` |
-| `image` | The image's name under the project: stored as `registry.turtlebyte.in/<project>/<image>` |
-| `workload-file` | The file that says what the app runs (image, port, settings, names of secrets) |
-| `environment` | Where a new release lands first: `staging`, or `production` for a project on the pipeline `production-only` |
+| `project` | The product's name on the server (`dashboard/products.txt` in the infrastructure repository) |
+| `image` | The image's name under the project: stored as `ghcr.io/turtlebyte-in/<project>/<image>` |
+| `stack` | The stack that runs it. The deploy key works for this stack only |
+| `check-url` | An address of the app as visitors ask it, answered by this stack. Needed unless `no-visitors` is `true` |
+| `check-text` | Text that answer must contain, best `${{ github.sha }}`. See "When is it green" |
+| `no-visitors` | `false` unless given. `true` for a stack nobody can ask from outside, such as a worker |
+| `registry`, `registry-user` | Another image store than GitHub's, and its sign-in. See "Another image store" |
 | `context` | The folder the image is built from. `.` unless given |
 | `dockerfile` | The Dockerfile, when it is not `Dockerfile` in that folder |
-| `version` | The release's version, for example `v0.2.9`. Left out, it is the tag's name when the run is for a tag, and nothing otherwise. See "Releasing by tag" |
-| `tag-on-main` | `true` unless given: a run for a tag is refused when the tag's commit is not on the repository's default branch. `false` deploys a tag from anywhere |
-| `build-args` | Build arguments, one `NAME=value` on each line. See "Build arguments and build secrets" |
-| `build-secret-github-token` | `false` unless given. `true` hands the job's own GitHub token to the build as the secret `github_token`, for a build that installs a private GitHub package. See "Build arguments and build secrets" |
-| `timeout-minutes` | The job's time limit. `20` unless given. Raise it for an image whose build takes long when no layers are kept |
-| `start-check-path` | A path the app answers without its secrets or its database, for example `/`. When given, the image is started the way the cluster starts it and must answer there before it is put in the registry |
-| `start-check-text` | Text that answer must contain, for example `${{ github.sha }}` |
-| `start-check-memory`, `start-check-cpus` | The limits for that start, as the app has them in the cluster. `256m` and `0.25` unless given |
-| `check-url` | An address of the app. When given, the job also waits, after the rollout, until it answers |
-| `check-text` | Text that answer must contain, for example `${{ github.sha }}` |
+| `version` | The release's version. Left out, it is the tag's name when the run is for a tag. See "Releasing by tag" |
+| `tag-on-main` | `true` unless given: a tag whose commit is not on the default branch is refused |
+| `build-args` | Build arguments, one `NAME=value` on each line. They are public |
+| `build-secret-github-token` | `false` unless given. `true` hands the job's own GitHub token to the build as the secret `github_token` |
+| `timeout-minutes` | The job's time limit. `30` unless given |
+| `start-check-path`, `start-check-port` | A path the app answers without its secrets or its database, and the port it listens on. When given, the image is started as on the server and must answer before it is stored |
+| `start-check-text` | Text that answer must contain |
+| `start-check-memory`, `start-check-cpus` | The limits for that start. `256m` and `0.25` unless given |
+| `delete-old-images` | `false` unless given. `true` keeps the newest ten images, those with a version and those still on the server, and deletes the others. Not tried yet |
 
 | Secret | What it is |
 |---|---|
-| `registry-password` | The project's registry password |
-| `openriti-client-secret` | The secret of the project's CI sign-in in OpenRiti |
-| `build-secrets` | Optional. Values the build needs and that must stay secret, one `id=value` on each line. See "Build arguments and build secrets" |
+| `deploy-key` | The private SSH key that may deploy this one stack |
+| `deploy-access-id`, `deploy-access-secret` | The program sign-in at Cloudflare that opens the way to the server |
+| `registry-password` | Only for another image store than GitHub's |
+| `build-secrets` | Optional. Values the build needs and that must stay secret, one `id=value` on each line |
 
-The job's output `image` is the image that was deployed, with its tag.
+The job's output `image` is the image that was deployed, with its fingerprint.
+
+The pipeline states no permissions of its own: its token has exactly what the calling job grants.
+`packages: write` stores the image; with another store `contents: read` is enough.
+
+## When is it green
+
+Only when visitors get the new version. All of this must be true:
+
+- **The server** says that this image, and no other, answers for the service. It is asked before
+  and after the visits.
+- **Ten visits in a row** to `check-url`, each over a new connection, are answered by Just
+  Dashboard's site of this product. Its web entry writes `X-Served-By` into every answer; the
+  cluster's old copy does not.
+- **Each answer contains `check-text`**, when it is given.
+
+The address is asked exactly as visitors ask it, so a page that Cloudflare keeps is seen as they see
+it. A kept page may be the old one. It counts only when `check-text` names the commit (its first 12
+characters or more) or the version; otherwise the job waits for a fresh answer and ends red after
+some minutes.
+
+Without `check-url` and without `no-visitors: true` the job stops before it builds.
+
+## When it is red
+
+| The log says | What is the case |
+|---|---|
+| `The server cannot be reached, or refuses this key` | Nothing was deployed |
+| `The server did not deploy` | On the server, `/opt/dashboard/deploy.sh <stack> releases` lists what can be gone back to |
+| `ANSWERS FROM ANOTHER PLACE` | The new version runs, but the name does not lead to Just Dashboard |
+| `is answered from Cloudflare's memory` | The new version runs; visitors may still get the old page |
+
+A failed check does not take the new version back by itself.
+
+## Another image store
+
+Avacend's images stay on our own server. Such a job passes the store's address and its sign-in, and
+the image is stored as `<registry>/<project>/<image>`:
+
+```yaml
+    with:
+      registry: registry.turtlebyte.in
+      registry-user: ci-avacend
+    secrets:
+      registry-password: ${{ secrets.REGISTRY_PASSWORD }}
+```
+
+GitHub's store takes images only from repositories of `TurtleByte-IN`.
 
 ## Releasing by tag
 
-A project that releases by pushing a tag, instead of on every merge to its main branch, calls
-the same pipeline. Three things in the caller differ: the trigger, the `if` and the
-`concurrency`.
+With the trigger `tags: ["v*"]` and `if: startsWith(github.ref, 'refs/tags/v')` on the job:
 
-```yaml
-name: Deploy
-
-on:
-  push:
-    tags: ["v*"]
-  workflow_dispatch:
-
-permissions:
-  contents: read
-
-# A release is never cancelled: a second tag waits for the first.
-concurrency:
-  group: deploy-${{ github.ref }}
-  cancel-in-progress: false
-
-jobs:
-  deploy:
-    # Only a tag deploys. Started by hand, the run must be started on a tag.
-    if: startsWith(github.ref, 'refs/tags/v')
-    uses: TurtleByte-IN/ci/.github/workflows/deploy.yml@v1
-    with:
-      project: avacend
-      image: sorting-360
-      workload-file: deploy/sorting-360.workload.json
-      environment: production
-    secrets:
-      registry-password: ${{ secrets.REGISTRY_PASSWORD }}
-      openriti-client-secret: ${{ secrets.OPENRITI_CI_CLIENT_SECRET }}
-```
-
-What the pipeline does for a tag, with no input set:
-
-- **The version is the tag's name**, as pushed (`v0.2.9`). The build gets it as the build
-  argument `VERSION`: declare `ARG VERSION` in the Dockerfile to use it. The image does not need
-  `.git` to learn its version.
-- **The image gets a second name**, `registry.turtlebyte.in/<project>/<image>:v0.2.9`, beside
-  the one made from its commit. The app runs under the commit's name; the version's name is for
-  finding a release in the registry. A tag that is pushed again on another commit moves the
-  version's name to the new image.
-- **The tag must be on the default branch.** A tag on any other commit is refused before
-  anything is built. `tag-on-main: false` turns this off: a tag then deploys whatever commit it
-  names. The job needs `permissions: contents: read` for the question.
-
-Pushing a tag deploys the commit it names, also an older one.
-
-`version` can be set by hand, in any run: it is then used instead of the tag's name. It may
-hold letters, digits, `_`, `.` and `-`. A tag whose name holds anything else (`release/1.2`)
-needs the input.
+- The version is the tag's name. The build gets it as the build argument `VERSION`, and the image is
+  also stored as `<image>:<version>`.
+- A tag on a commit that is not on the default branch is refused before anything is built.
+- The tag deploys the commit it names, also an older one.
 
 ## Build arguments and build secrets
 
@@ -124,118 +145,34 @@ needs the input.
     with:
       build-args: |
         PUBLIC_SITE_URL=https://example.com
-        GUIDE_REF=${{ vars.GUIDE_REF }}
     secrets:
       build-secrets: |
         npm_token=${{ secrets.NPM_TOKEN }}
 ```
 
-**A build argument is public.** The build log and the image's history show its value. The
-Dockerfile declares it with `ARG NAME`. `BUILD` and `VERSION` are set by the pipeline and are
-refused here.
-
-**A build secret reaches neither a layer nor the log.** The Dockerfile reads it in the one step
-that needs it, as a file:
-
-```dockerfile
-RUN --mount=type=secret,id=npm_token NPM_TOKEN=$(cat /run/secrets/npm_token) npm ci
-```
-
-One secret is one line, `id=value`; a value of several lines (a key file) must be stored encoded
-in one line. A secret that is empty stops the job before the build.
-
-**A private GitHub package** needs a token that reads packages. The job has one of its own, so
-none has to be stored. Grant it on the calling job and ask for it:
-
-```yaml
-jobs:
-  deploy:
-    permissions:
-      contents: read
-      packages: read
-    uses: TurtleByte-IN/ci/.github/workflows/deploy.yml@v1
-    with:
-      build-secret-github-token: true
-```
-
-```dockerfile
-RUN --mount=type=secret,id=github_token \
-    NODE_AUTH_TOKEN=$(cat /run/secrets/github_token) npm ci
-```
-
-The pipeline states no permissions of its own: its token has exactly what the calling job
-grants. A package that belongs to another repository must let this repository in, in the
-package's settings under "Manage Actions access", or the token is refused whatever the job
-grants.
-
-What a changed value does:
-
-- **A changed build argument is built**, also when the commit is the same: the version and the
-  build arguments are part of the image's name (see "What it does"), and a Dockerfile step that
-  uses the argument is not taken from the kept layers.
-- **A changed build secret is not noticed.** Its value is in no name and no layer, so the same
-  commit is not built again and a kept layer is reused.
-
-A value that changes without a commit (a variable of the repository) reaches the app on the next
-run of the workflow, not by itself.
-
-## A scheduled task
-
-A task that runs on a schedule and answers nothing (an app of kind `cronjob/scheduled-task`) is
-deployed with the same call, without `start-check-path` and `check-url`: there is nothing to
-ask. The pipeline sees from OpenRiti's picture that the app is a `CronJob` and not a
-`Deployment`, and is done when the `CronJob` names the new image. The task's next run uses it; a
-run that is already going finishes on the old image.
-
-A task that runs the same image as another app is a second job with the same `project` and
-`image` and its own `workload-file`. With `needs:` on the first job the image is already in the
-registry, and the second job skips the build.
-
-```yaml
-  deploy-backup:
-    needs: deploy
-    uses: TurtleByte-IN/ci/.github/workflows/deploy.yml@v1
-    with:
-      project: avacend
-      image: sorting-360
-      workload-file: deploy/sorting-360-backup.workload.json
-      environment: production
-    secrets:
-      registry-password: ${{ secrets.REGISTRY_PASSWORD }}
-      openriti-client-secret: ${{ secrets.OPENRITI_CI_CLIENT_SECRET }}
-```
+- **A build argument is public:** the build log and the image's history show it. `BUILD` (the commit)
+  and `VERSION` are set by the pipeline and refused here.
+- **A build secret reaches neither a layer nor the log.** The Dockerfile reads it with
+  `RUN --mount=type=secret,id=npm_token`. An empty one stops the job. A value of several lines must be
+  stored encoded in one line.
+- **A private GitHub package** needs `build-secret-github-token: true`; the secret's id is
+  `github_token`. A package of another repository must let this repository in ("Manage Actions access").
+- A changed build argument is built, also for the same commit. A changed build secret is not noticed.
 
 ## What it does
 
-1. **Builds the image** for the server's processor (Arm). The build is given `BUILD=<commit>`
-   as a build argument, `VERSION=<version>` when there is a version, and the caller's own.
-   The image is named `<image>:<first twelve characters of the commit>`. With a version or
-   build arguments, eight characters made from them follow (`:1a2b3c4d5e6f-9f8e7d6c`): the same
-   commit built with other values is another image. With a version it is also stored as
-   `<image>:<version>`.
-2. **Reuses the last build's layers.** A runner starts with an empty Docker, so the layers are
-   kept in the registry beside the image, under the tag `build-cache`. Only what changed is built
-   again.
-3. **Refuses an image the cluster would refuse.** The image's `USER` must be a number other than
-   0: the cluster runs nothing as root, and cannot tell that a name is not root. With
-   `start-check-path`, the image is also started without any extra right and within its limits,
-   and must answer. A binary that carries a file capability does not start that way. An image
-   that fails here never reaches the registry.
-4. **Skips the build on a re-run** of a commit whose image, built with the same version and
-   build arguments, is already in the registry, and in a second job that deploys the same image.
-5. **Tells OpenRiti** to run that image, with the workload file as it is in the commit.
-6. **Waits for the rollout:** every copy on the new image and ready, no old copy left. For a
-   scheduled task: its `CronJob` names the new image.
+1. Builds the image for the server's processor (Arm) and reuses the last build's layers, kept beside
+   the image as `build-cache`. The name is made from the commit, the version and the build arguments;
+   if that image is already stored, it is not built again.
+2. Refuses an image whose `USER` is not a number other than 0, and one that fails the start check.
+3. Stores the image. From here on only its fingerprint counts.
+4. Tells the server, through Cloudflare's tunnel, to run exactly that fingerprint.
+5. Proves that visitors get it ("When is it green").
 
-One deploy of an app runs at a time; the app is the one its workload file names. A second
-waits and is not cancelled, so the newest commit always ends up live.
+One deploy of a stack runs at a time; a second one waits. It runs on the runner on our server,
+`[self-hosted, linux, x64, turtlebyte]`; `x64` is only the label's old name.
 
-It runs on the runner on our server, `[self-hosted, linux, x64, turtlebyte]`, and takes one job:
-a second job would wait for a second runner.
+Scheduled tasks are not covered: v2 deploys stacks that stay up.
 
-## Versions
-
-Projects call it at `@v1`, a tag that has moved since it was made.
-
-The infrastructure repository's `docs/moving-a-project.md` describes the whole shape of a
-project's CI: which jobs, on which runners.
+What a stack needs on the server is described in the infrastructure repository, `dashboard/README.md`.
+`tests/last-check.sh` tries the last check against a made-up site.
