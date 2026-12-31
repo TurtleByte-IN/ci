@@ -284,7 +284,26 @@ jobs:
           # step that uses a build argument is built again when its value
           # changed.
           cache="$repository:build-cache"
-          docker buildx build --platform linux/arm64 \
+
+          # Docker Hub gives one address only so many downloads an hour, and all
+          # our builds share the server's address. So the build asks Google's
+          # copy of Docker Hub first, and Docker Hub itself for what is missing
+          # there. A base image named by its fingerprint stays that image,
+          # wherever it comes from. Only a builder of the job's own can be told
+          # this. `network=host` gives it the runner's own network and names.
+          builder="build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          printf '[registry."docker.io"]\n  mirrors = ["mirror.gcr.io"]\n' > "$secrets.toml"
+          trap 'docker buildx rm "$builder" >/dev/null 2>&1 || true; rm -rf "$secrets" "$secrets.toml"' EXIT
+          # BuildKit v0.35.2, itself from the copy first.
+          buildkit=moby/buildkit@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+          for from in mirror.gcr.io docker.io; do
+            docker buildx create --name "$builder" --driver docker-container --bootstrap \
+              --driver-opt "image=$from/$buildkit,network=host" --buildkitd-config "$secrets.toml" && break
+            docker buildx rm "$builder" >/dev/null 2>&1 || true
+          done
+          docker buildx inspect "$builder" >/dev/null || { echo "The builder did not start."; exit 1; }
+
+          docker buildx build --builder "$builder" --platform linux/arm64 --provenance=false \
             "${args[@]}" \
             --cache-from "type=registry,ref=$cache" \
             --cache-to "type=registry,ref=$cache,mode=max,image-manifest=true,oci-mediatypes=true" \
