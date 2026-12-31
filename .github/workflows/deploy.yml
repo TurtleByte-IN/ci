@@ -1,32 +1,48 @@
-# The deploy pipeline every project calls: build the app's image, put it in
-# our registry, tell OpenRiti to run it, and wait until it has rolled out.
-# README.md shows how a project calls it.
+# The deploy pipeline for products that run under Just Dashboard: build the
+# app's image, store it, tell the server to run exactly that image, and prove
+# that visitors get it. README.md shows how a project calls it. Products that
+# still run in the cluster call `@v1`, which is a tag and does not change.
 #
 # It is one job, because a second job would wait for a second runner. It runs
 # on the runner that sits on our server: the image must be built for the
-# server's processor (Arm), and from there the registry is reached without
-# leaving the server.
+# server's processor (Arm).
 name: Deploy
 
 on:
   workflow_call:
     inputs:
       project:
-        description: "The project's name in OpenRiti, for example `avacend`. Its CI signs in as `ci-<project>`."
+        description: "The product's name on the server, for example `gommit` (dashboard/server/products.txt in the infrastructure repository)."
         required: true
         type: string
       image:
-        description: "The image's name under the project, for example `sorting-360`. It is stored as registry.turtlebyte.in/<project>/<image>."
+        description: "The image's name under the project, for example `account`. It is stored as ghcr.io/turtlebyte-in/<project>/<image>."
         required: true
         type: string
-      workload-file:
-        description: "The file in the calling repository that says what the app runs, for example `deploy/sorting-360.workload.json`."
+      stack:
+        description: "The stack that runs it, for example `gommit-account`. The deploy key works for this stack only."
         required: true
         type: string
-      environment:
-        description: "Where a new release lands first: `staging`, or `production` for a project on the pipeline `production-only`."
-        required: true
+      check-url:
+        description: "An address of the app as visitors ask it. The job is green only when the new version answers there. Needed unless `no-visitors` is set. This stack itself must answer it, not another stack of the product."
         type: string
+        default: ""
+      check-text:
+        description: "Text the answer from check-url must contain besides, best the commit or the version. Needed when Cloudflare keeps the page: only the commit (12 characters or more) or the version proves that a kept answer is the new one."
+        type: string
+        default: ""
+      no-visitors:
+        description: "Set to true for a stack nobody can ask from outside, such as a worker. Then only the server is asked whether the new version runs."
+        type: boolean
+        default: false
+      registry:
+        description: "The image store. GitHub's needs no password. Another one needs `registry-user` and the secret `registry-password`, and stores the image as <registry>/<project>/<image>."
+        type: string
+        default: ghcr.io
+      registry-user:
+        description: "The sign-in for another image store than GitHub's."
+        type: string
+        default: ""
       context:
         description: "The folder the image is built from."
         type: string
@@ -48,78 +64,77 @@ on:
         type: string
         default: ""
       build-secret-github-token:
-        description: "Set to true to hand the job's own GitHub token to the build as the secret `github_token`, for a build that installs a private GitHub package. The calling job must grant `packages: read`."
+        description: "Set to true to hand the job's own GitHub token to the build as the secret `github_token`, for a build that installs a private GitHub package. The calling job grants `packages: write` already, which includes reading."
         type: boolean
         default: false
       timeout-minutes:
         description: "The job's time limit in minutes. Raise it for an image whose build without kept layers takes long."
         type: number
-        default: 20
+        default: 30
       start-check-path:
-        description: "A path the app answers without its secrets or its database, for example `/`. When set, the image is started the way the cluster starts it and must answer there before it is put in the registry. Leave empty for an app that cannot start alone."
+        description: "A path the app answers without its secrets or its database, for example `/`. When set, the image is started as on the server and must answer there before it is stored. Leave empty for an app that cannot start alone."
         type: string
         default: ""
+      start-check-port:
+        description: "The port the app listens on, for that start."
+        type: number
+        default: 0
       start-check-text:
         description: "Text the answer on start-check-path must contain, for example the commit. Left empty, any successful answer counts."
         type: string
         default: ""
       start-check-memory:
-        description: "The memory limit for that start, as the app has in the cluster, for example `128m`."
+        description: "The memory limit for that start, as the app has on the server, for example `128m`."
         type: string
         default: "256m"
       start-check-cpus:
         description: "The CPU limit for that start, for example `0.25`."
         type: string
         default: "0.25"
-      check-url:
-        description: "An address of the app. When set, the job also waits until it answers."
-        type: string
-        default: ""
-      check-text:
-        description: "Text the answer from check-url must contain, for example the commit. Left empty, any successful answer counts."
-        type: string
-        default: ""
+      delete-old-images:
+        description: "Set to true to delete images of this name beyond the newest ten, never one that is still on the server. Only for GitHub's store."
+        type: boolean
+        default: false
     secrets:
+      deploy-key:
+        description: "The private SSH key that may deploy this one stack."
+        required: true
+      deploy-access-id:
+        description: "The program sign-in at Cloudflare that opens the way to the server's SSH."
+        required: true
+      deploy-access-secret:
+        description: "Its secret."
+        required: true
       registry-password:
-        description: "The project's registry password."
-        required: true
-      openriti-client-secret:
-        description: "The secret of the project's CI sign-in in OpenRiti."
-        required: true
+        description: "Only for another image store than GitHub's."
+        required: false
       build-secrets:
         description: "Values the build needs and that must stay secret, one `id=value` on each line. The Dockerfile reads one with `RUN --mount=type=secret,id=<id>`. They reach neither a layer nor the build log."
         required: false
     outputs:
       image:
-        description: "The image that was deployed, with its tag."
+        description: "The image that was deployed, with its fingerprint (<image>@sha256:…)."
         value: ${{ jobs.deploy.outputs.image }}
 
 # No `permissions` here on purpose: the token in this job gets exactly what
-# the calling job grants. A called workflow can only take permissions away,
-# and one that asked for more than a caller grants would not start, so a
-# fixed list here would either block `packages: read` for the one build that
-# needs it or break every caller that grants less. Callers grant
-# `contents: read`, and `packages: read` only with `build-secret-github-token`.
+# the calling job grants, and a called workflow that asked for more than its
+# caller grants would not start. Callers grant `contents: read` and, for
+# GitHub's image store, `packages: write`.
 
 jobs:
   deploy:
     runs-on: [self-hosted, linux, x64, turtlebyte]
     timeout-minutes: ${{ inputs.timeout-minutes }}
-    # One deploy of an app at a time. A second one waits; it is not cancelled,
-    # so the newest commit always ends up live. The app is named by its
-    # workload file, not by its image: two apps that run the same image (an
-    # app and its scheduled task) each wait in their own line. In one line, a
-    # third deploy would cancel the second while it waits.
+    # One deploy of a stack at a time. A second one waits; it is not cancelled,
+    # so the newest commit always ends up live.
     concurrency:
-      group: deploy-${{ inputs.project }}-${{ inputs.workload-file }}-${{ inputs.environment }}
+      group: deploy-${{ inputs.stack }}
       cancel-in-progress: false
     outputs:
-      image: ${{ steps.build.outputs.image }}
+      image: ${{ steps.store.outputs.exact }}
     env:
-      REGISTRY: registry.turtlebyte.in
-      SIGN_IN: ci-${{ inputs.project }}
-      WORKLOAD_FILE: ${{ inputs.workload-file }}
-      ENVIRONMENT: ${{ inputs.environment }}
+      REGISTRY: ${{ inputs.registry }}
+      STACK: ${{ inputs.stack }}
     steps:
       # A release tag deploys to production, so it must name a commit that
       # went through the default branch. Asked before anything is built.
@@ -130,9 +145,27 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
           TAG_ON_MAIN: ${{ inputs.tag-on-main }}
+          CHECK_URL: ${{ inputs.check-url }}
+          NO_VISITORS: ${{ inputs.no-visitors }}
+          START_PATH: ${{ inputs.start-check-path }}
+          START_PORT: ${{ inputs.start-check-port }}
+          REGISTRY_USER: ${{ inputs.registry-user }}
           MAIN: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
+          # Asked before anything is built: a deploy that nobody checks from the
+          # outside must say so itself.
+          if [ -z "$CHECK_URL" ] && [ "$NO_VISITORS" != true ]; then
+            echo "check-url is missing. Without it nothing proves that visitors get the new version. For a stack without visitors, set \`no-visitors: true\`."; exit 1
+          fi
+          if [ -n "$START_PATH" ] && [ "$START_PORT" = 0 ]; then
+            echo "start-check-path needs start-check-port, the port the app listens on."; exit 1
+          fi
+          if [ "$REGISTRY" = ghcr.io ]; then
+            [ "$GITHUB_REPOSITORY_OWNER" = TurtleByte-IN ] || { echo "Only TurtleByte's images go to GitHub. Pass \`registry\`, \`registry-user\` and the secret \`registry-password\`."; exit 1; }
+          elif [ -z "$REGISTRY_USER" ]; then
+            echo "The image store $REGISTRY needs \`registry-user\` and the secret \`registry-password\`."; exit 1
+          fi
           ask() { curl -sf -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY$1"; }
           if [ "$GITHUB_REF_TYPE" = tag ]; then
             [ -n "$VERSION" ] || VERSION=$GITHUB_REF_NAME
@@ -155,13 +188,18 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "the version is ${VERSION:-not set}"
 
-      - uses: actions/checkout@v6
+      # Pinned to the commit of v6.1.0: a tag can be moved. The token does not
+      # stay behind for the build.
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
 
       - name: Build the image
         id: build
         shell: bash
         env:
           REGISTRY_PASSWORD: ${{ secrets.registry-password }}
+          REGISTRY_USER: ${{ inputs.registry-user }}
           NAME: ${{ inputs.project }}/${{ inputs.image }}
           CONTEXT: ${{ inputs.context }}
           DOCKERFILE: ${{ inputs.dockerfile }}
@@ -194,8 +232,17 @@ jobs:
           if [ -n "$VERSION$given" ]; then
             tag="$tag-$(printf '%s\n%s' "$VERSION" "$given" | sha256sum | cut -c1-8)"
           fi
-          image="$REGISTRY/$NAME:$tag"
-          echo "$REGISTRY_PASSWORD" | docker login "$REGISTRY" -u "$SIGN_IN" --password-stdin
+          if [ "$REGISTRY" = ghcr.io ]; then
+            # The job's own token: no password to keep, and the first push links
+            # the image to this repository.
+            name="turtlebyte-in/$NAME" user=$GITHUB_ACTOR password=$GITHUB_TOKEN
+          else
+            name=$NAME user=$REGISTRY_USER password=$REGISTRY_PASSWORD
+          fi
+          repository="$REGISTRY/$name"
+          image="$repository:$tag"
+          printf %s "$password" | docker login "$REGISTRY" -u "$user" --password-stdin
+          echo "REPOSITORY=$repository" >> "$GITHUB_ENV"
           echo "image=$image" >> "$GITHUB_OUTPUT"
           echo "IMAGE=$image" >> "$GITHUB_ENV"
 
@@ -236,7 +283,7 @@ jobs:
           # `build-cache`. Only what changed since then is built again; a
           # step that uses a build argument is built again when its value
           # changed.
-          cache="$REGISTRY/$NAME:build-cache"
+          cache="$repository:build-cache"
           docker buildx build --platform linux/arm64 \
             "${args[@]}" \
             --cache-from "type=registry,ref=$cache" \
@@ -244,31 +291,31 @@ jobs:
             ${DOCKERFILE:+--file "$DOCKERFILE"} \
             --tag "$image" --load "$CONTEXT"
 
-      # An image the cluster would refuse or that would crash there is stopped
-      # here, before it reaches the registry. The cluster runs every app
-      # without root, without any extra right (a binary that carries a file
-      # capability will not start), and within its limits.
-      - name: Start the image as the cluster does
+      # An image that would crash on the server is stopped here, before it
+      # reaches the image store. Every app runs there without root, without any
+      # extra right (a binary that carries a file capability will not start),
+      # and within its limits.
+      - name: Start the image as the server does
         if: steps.build.outputs.built == 'yes'
         env:
           CHECK_PATH: ${{ inputs.start-check-path }}
+          CHECK_PORT: ${{ inputs.start-check-port }}
           CHECK_TEXT: ${{ inputs.start-check-text }}
           CHECK_MEMORY: ${{ inputs.start-check-memory }}
           CHECK_CPUS: ${{ inputs.start-check-cpus }}
         run: |
           set -eu
-          # The cluster must see a user number that is not 0. A name such as
-          # `nginx` is refused too: it cannot tell that a name is not root.
+          # A number that is not 0. A name such as `nginx` is refused too: it
+          # does not tell whether it is root.
           user=$(docker image inspect -f '{{.Config.User}}' "$IMAGE")
           case "${user%%:*}" in
-            ""|0) echo "The image runs as root (USER is \"$user\"). The cluster refuses it: set USER to a number other than 0 in the Dockerfile."; exit 1 ;;
-            *[!0-9]*) echo "The image's USER is the name \"$user\". The cluster refuses a name: set USER to that user's number in the Dockerfile."; exit 1 ;;
+            ""|0) echo "The image runs as root (USER is \"$user\"). That is refused: set USER to a number other than 0 in the Dockerfile."; exit 1 ;;
+            *[!0-9]*) echo "The image's USER is the name \"$user\". A name is refused: set USER to that user's number in the Dockerfile."; exit 1 ;;
           esac
           echo "the image runs as user $user"
           [ -n "$CHECK_PATH" ] || { echo "no start-check-path given: the image is not started here"; exit 0; }
 
-          port=$(jq -r '[.spec.endpoints[]?.port] | first // empty' "$WORKLOAD_FILE")
-          [ -n "$port" ] || { echo "$WORKLOAD_FILE names no endpoint port, so there is nothing to ask"; exit 1; }
+          port=$CHECK_PORT
           name="start-check-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
           docker run -d --name "$name" --cap-drop ALL --security-opt no-new-privileges \
@@ -290,98 +337,201 @@ jobs:
           done
           echo "Nothing answered on $port$CHECK_PATH within a minute:"; docker logs "$name"; exit 1
 
-      - name: Put the image in the registry
-        if: steps.build.outputs.built == 'yes'
-        run: docker push "$IMAGE"
-
-      # The registry gives the image a second name; nothing is copied. A
-      # second job for the same image names it again, which changes nothing.
-      - name: Store the image under its version too
-        if: steps.release.outputs.version != ''
+      - name: Put the image in the store
+        id: store
         env:
-          NAME: ${{ inputs.project }}/${{ inputs.image }}
+          BUILT: ${{ steps.build.outputs.built }}
           VERSION: ${{ steps.release.outputs.version }}
-        run: docker buildx imagetools create --tag "$REGISTRY/$NAME:$VERSION" "$IMAGE"
-
-      - name: Tell OpenRiti what to run
-        env:
-          OPENRITI_CLIENT_SECRET: ${{ secrets.openriti-client-secret }}
         run: |
           set -eu
-          api=https://openriti-api.turtlebyte.in/api/v1
-          token=$(curl -sf -X POST https://openriti-login.turtlebyte.in/oauth2/token \
-            --data-urlencode grant_type=client_credentials \
-            --data-urlencode "client_id=$SIGN_IN" \
-            --data-urlencode "client_secret=$OPENRITI_CLIENT_SECRET" | jq -r .access_token)
-          echo "::add-mask::$token"
+          [ "$BUILT" != yes ] || docker push "$IMAGE"
+          # The store gives the image a second name; nothing is copied.
+          [ -z "$VERSION" ] || docker buildx imagetools create --tag "$REPOSITORY:$VERSION" "$IMAGE"
+          # From here on only the fingerprint counts: a name can be moved to
+          # another image, a fingerprint cannot.
+          digest=$(docker buildx imagetools inspect "$IMAGE" --format '{{json .Manifest}}' | jq -r .digest)
+          echo "$digest" | grep -Eqx 'sha256:[0-9a-f]{64}' || { echo "the store names no fingerprint for $IMAGE"; exit 1; }
+          echo "exact=$REPOSITORY@$digest" >> "$GITHUB_OUTPUT"
+          echo "EXACT=$REPOSITORY@$digest" >> "$GITHUB_ENV"
+          echo "$IMAGE is $digest"
 
-          jq --arg image "$IMAGE" 'del(.apiVersion, .kind) | .spec.container.image = $image' "$WORKLOAD_FILE" > "$RUNNER_TEMP/workload.json"
-          name=$(jq -r .metadata.name "$RUNNER_TEMP/workload.json")
-          namespace=$(jq -r .metadata.namespace "$RUNNER_TEMP/workload.json")
-
-          # A new app is created, an existing one replaced.
-          code=$(curl -s -o "$RUNNER_TEMP/response.json" -w '%{http_code}' -X POST "$api/namespaces/$namespace/workloads" \
-            -H "Authorization: Bearer $token" -H "Content-Type: application/json" --data @"$RUNNER_TEMP/workload.json")
-          if [ "$code" = 409 ]; then
-            code=$(curl -s -o "$RUNNER_TEMP/response.json" -w '%{http_code}' -X PUT "$api/namespaces/$namespace/workloads/$name" \
-              -H "Authorization: Bearer $token" -H "Content-Type: application/json" --data @"$RUNNER_TEMP/workload.json")
-          fi
-          case "$code" in
-            200|201) echo "OpenRiti accepted $IMAGE for $name" ;;
-            *) echo "OpenRiti refused it ($code):"; cat "$RUNNER_TEMP/response.json"; exit 1 ;;
+      # The server's SSH is behind Cloudflare's login; no port is open. The
+      # sign-in below opens the way, and the key can only run deploy.sh for its
+      # own stack (dashboard/server/ in the infrastructure repository).
+      - name: Open the way to the server
+        env:
+          DEPLOY_KEY: ${{ secrets.deploy-key }}
+          TUNNEL_SERVICE_TOKEN_ID: ${{ secrets.deploy-access-id }}
+          TUNNEL_SERVICE_TOKEN_SECRET: ${{ secrets.deploy-access-secret }}
+        run: |
+          set -eu
+          umask 077
+          mkdir -p "$RUNNER_TEMP/way"; cd "$RUNNER_TEMP/way"
+          case $(uname -m) in
+            aarch64) kind=arm64 sum=4dcab96c353485a9b7f3919c2762f2875560553469460c821a696b6f16e2d947 ;;
+            x86_64) kind=amd64 sum=758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2 ;;
           esac
-
-      - name: Wait until the new build has rolled out
-        env:
-          OPENRITI_CLIENT_SECRET: ${{ secrets.openriti-client-secret }}
-        run: |
-          set -eu
-          api=https://openriti-api.turtlebyte.in/api/v1
-          token=$(curl -sf -X POST https://openriti-login.turtlebyte.in/oauth2/token \
-            --data-urlencode grant_type=client_credentials \
-            --data-urlencode "client_id=$SIGN_IN" \
-            --data-urlencode "client_secret=$OPENRITI_CLIENT_SECRET" | jq -r .access_token)
-          echo "::add-mask::$token"
-          name=$(jq -r .metadata.name "$WORKLOAD_FILE")
-          namespace=$(jq -r .metadata.namespace "$WORKLOAD_FILE")
-          url="$api/namespaces/$namespace/releasebindings/$name-$ENVIRONMENT/k8sresources/tree"
-          # OpenRiti's own picture of the app. An app that stays up is a
-          # Deployment: done when every copy runs the new image, is ready,
-          # and no old copy is left. A scheduled task is a CronJob and no
-          # Deployment, and nothing of it runs between two runs: done when
-          # the CronJob names the new image, so its next run uses it.
-          for i in $(seq 1 200); do
-            state=$(curl -sf -H "Authorization: Bearer $token" "$url" | jq -r --arg image "$IMAGE" '
-              def made($kind): [.. | objects | select(.kind? == $kind and (.object.spec? != null)) | .object] | first;
-              made("Deployment") as $deployment | made("CronJob") as $task
-              | if $deployment != null then $deployment
-                | if .spec.template.spec.containers[0].image != $image then "still on \(.spec.template.spec.containers[0].image)"
-                  elif (.status.observedGeneration // 0) < .metadata.generation then "rollout not started"
-                  elif (.status.updatedReplicas // 0) < .spec.replicas then "\(.status.updatedReplicas // 0) of \(.spec.replicas) copies on the new build"
-                  elif (.status.replicas // 0) > (.status.updatedReplicas // 0) then "old copies still running"
-                  elif (.status.availableReplicas // 0) < .spec.replicas then "\(.status.availableReplicas // 0) of \(.spec.replicas) copies ready"
-                  else "rolled out" end
-                elif $task != null then $task.spec.jobTemplate.spec.template.spec.containers[0].image
-                | if . != $image then "still on \(.)"
-                  else "scheduled task set to the new build; its next run uses it" end
-                else "no Deployment or CronJob yet" end' 2>/dev/null) || state="OpenRiti did not answer"
-            [ "$state" = "${last:-}" ] || echo "$name: $state"
-            last=$state
-            case "$state" in "rolled out"|"scheduled task set to the new build"*) exit 0 ;; esac
-            sleep 3
-          done
-          echo "$name did not roll out $IMAGE within ten minutes"; exit 1
-
-      - name: Wait until the app answers
-        if: inputs.check-url != ''
-        env:
-          CHECK_URL: ${{ inputs.check-url }}
-          CHECK_TEXT: ${{ inputs.check-text }}
-        run: |
-          for i in $(seq 1 60); do
-            if body=$(curl -sf -m 10 "$CHECK_URL") && { [ -z "$CHECK_TEXT" ] || printf '%s' "$body" | grep -qF -- "$CHECK_TEXT"; }; then
-              echo "$CHECK_URL answers${CHECK_TEXT:+ with \"$CHECK_TEXT\"}"; exit 0
-            fi
+          curl -fsSL --retry 5 --retry-all-errors -o cloudflared "https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-linux-$kind"
+          echo "$sum  cloudflared" | sha256sum -c - >/dev/null
+          chmod 700 cloudflared
+          printf '%s\n' "$DEPLOY_KEY" > key
+          # The server's own key, so nobody else can pose as it.
+          echo "ssh.turtlebyte.in ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIN/3krPpBZSqW68MDpcYxg9VkYVG/gstjjb4371wfMNJ" > known_hosts
+          cat > server <<EOF
+          #!/bin/sh
+          exec ssh -F none -i "$PWD/key" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=30 \\
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$PWD/known_hosts" -o GlobalKnownHostsFile=/dev/null \\
+            -o ServerAliveInterval=15 -o ServerAliveCountMax=4 \\
+            -o ProxyCommand="$PWD/cloudflared access ssh --hostname ssh.turtlebyte.in" \\
+            dashdeploy@ssh.turtlebyte.in "\$@"
+          EOF
+          chmod 700 server
+          # A question that changes nothing. If the way is closed, the job ends
+          # here, before the server was told anything.
+          for i in 1 2 3 4 5; do
+            if ./server images >/dev/null; then echo "the server answers"; exit 0; fi
             sleep 5
           done
-          echo "$CHECK_URL did not answer${CHECK_TEXT:+ with \"$CHECK_TEXT\"} within five minutes"; exit 1
+          echo "The server cannot be reached, or refuses this key. Nothing was deployed."; exit 1
+
+      - name: Tell the server to run exactly this image
+        env:
+          TUNNEL_SERVICE_TOKEN_ID: ${{ secrets.deploy-access-id }}
+          TUNNEL_SERVICE_TOKEN_SECRET: ${{ secrets.deploy-access-secret }}
+        run: |
+          set -eu
+          server="$RUNNER_TEMP/way/server"
+          code=0; "$server" deploy "$EXACT" || code=$?
+          case $code in
+            0) ;;
+            # The connection broke; the server may still be at it.
+            255) echo "The connection to the server was lost. Asking what it runs." ;;
+            *) echo "The server did not deploy $EXACT. What ran before is named by \`releases\` (README.md, \"When a deploy fails\")."; exit 1 ;;
+          esac
+          for i in $(seq 1 60); do
+            if said=$("$server" serving "$EXACT" 2>&1); then echo "$said"; exit 0; fi
+            [ "$said" = "${last:-}" ] || echo "$said"
+            last=$said
+            sleep 10
+          done
+          echo "The server does not run $EXACT alone after ten minutes."; exit 1
+
+      # Green means: visitors get this version. Three things together prove it.
+      #
+      # 1. The server says that this image, and no other, answers for the
+      #    service. Asked before and after the visits below.
+      # 2. The web entry of Just Dashboard writes its product into every answer
+      #    (`X-Served-By`). An answer from the old place, the cluster, has no
+      #    such line.
+      # 3. The text asked for, best the commit.
+      #
+      # The address is asked exactly as visitors ask it. With anything added,
+      # Cloudflare would fetch a fresh page for this check while visitors go on
+      # getting the page it keeps. A kept page carries the line of 2 too, also
+      # when it is from the release before. So it counts only when the text
+      # asked for names this commit or this version.
+      #
+      # Ten visits in a row, each over a connection of its own: one answer from
+      # anywhere else and the count starts again.
+      - name: Prove that visitors get the new version
+        env:
+          TUNNEL_SERVICE_TOKEN_ID: ${{ secrets.deploy-access-id }}
+          TUNNEL_SERVICE_TOKEN_SECRET: ${{ secrets.deploy-access-secret }}
+          PRODUCT: ${{ inputs.project }}
+          CHECK_URL: ${{ inputs.check-url }}
+          CHECK_TEXT: ${{ inputs.check-text }}
+          VERSION: ${{ steps.release.outputs.version }}
+          PAUSE: "3"
+        run: |
+          set -eu
+          server="$RUNNER_TEMP/way/server"
+          if [ -z "$CHECK_URL" ]; then
+            "$server" serving "$EXACT"
+            echo "This stack has no visitors: only the server was asked."; exit 0
+          fi
+          head="$RUNNER_TEMP/head" body="$RUNNER_TEMP/body"
+          names_release=no
+          case $CHECK_TEXT in *"$(echo "$GITHUB_SHA" | cut -c1-12)"*) names_release=yes ;; esac
+          if [ -n "$VERSION" ]; then case $CHECK_TEXT in *"$VERSION"*) names_release=yes ;; esac; fi
+          [ "$names_release" = yes ] || echo "check-text names neither the commit nor the version, so an answer from Cloudflare's memory does not count."
+          field() { tr -d '\r' < "$head" | sed -n "s/^$1: *//Ip" | tail -1; }
+          visit() {
+            : > "$head"; : > "$body"
+            code=$(curl -s -m 10 -D "$head" -o "$body" -w '%{http_code}' "$CHECK_URL") || { echo "does not answer"; return 1; }
+            by=$(field x-served-by) kept=$(field cf-cache-status)
+            case $code in 2??) ;; *) echo "answers $code"; return 1 ;; esac
+            [ "$by" = "just-dashboard/$PRODUCT" ] || { echo "ANSWERS FROM ANOTHER PLACE than Just Dashboard's $PRODUCT (it says \"${by:-nothing}\"): visitors do not get what was just deployed"; return 1; }
+            if [ "$names_release" = no ]; then
+              case $kept in HIT|STALE|REVALIDATED|UPDATING) echo "is answered from Cloudflare's memory ($kept), perhaps with the old page: let the page show the commit, and ask for it with check-text"; return 1 ;; esac
+            fi
+            [ -z "$CHECK_TEXT" ] || grep -qF -- "$CHECK_TEXT" "$body" || { echo "answers without \"$CHECK_TEXT\""; return 1; }
+          }
+          good=0 last=""
+          for i in $(seq 1 100); do
+            if said=$(visit); then
+              good=$((good + 1))
+              [ "$good" -lt 10 ] || break
+              [ "$good" -gt 1 ] || last=""
+              sleep 1; continue
+            fi
+            [ "$said" = "$last" ] || echo "$CHECK_URL $said"
+            last=$said good=0
+            sleep "$PAUSE"
+          done
+          [ "$good" -ge 10 ] || { echo "Visitors do NOT get the new version at $CHECK_URL."; exit 1; }
+          "$server" serving "$EXACT" || { echo "During the check the server changed to another version."; exit 1; }
+          echo "Ten visits in a row to $CHECK_URL got the new version."
+
+      - name: Ask which images the server keeps
+        id: kept
+        if: inputs.delete-old-images
+        env:
+          TUNNEL_SERVICE_TOKEN_ID: ${{ secrets.deploy-access-id }}
+          TUNNEL_SERVICE_TOKEN_SECRET: ${{ secrets.deploy-access-secret }}
+        run: echo "images=$("$RUNNER_TEMP/way/server" images | tr '\n' ' ')" >> "$GITHUB_OUTPUT"
+
+      - name: Take the key and the sign-in away
+        if: always()
+        run: |
+          rm -rf "$RUNNER_TEMP/way"
+          docker logout "$REGISTRY" >/dev/null 2>&1 || true
+
+      # Deletes only what this repository stored under this name. Kept: the
+      # newest ten, everything with a version's name, the kept layers, and what
+      # is still on the server, since it runs or can be gone back to. A fault here
+      # does not make the deploy red.
+      - name: Delete old images
+        if: inputs.delete-old-images && inputs.registry == 'ghcr.io'
+        continue-on-error: true
+        shell: python3 -I {0}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE: ${{ inputs.project }}/${{ inputs.image }}
+          ON_SERVER: ${{ steps.kept.outputs.images }}
+        run: |
+          import json, os, re, sys, urllib.parse, urllib.request
+          base = f"{os.environ['GITHUB_API_URL']}/orgs/TurtleByte-IN/packages/container/{urllib.parse.quote(os.environ['PACKAGE'], safe='')}/versions"
+
+          def ask(address, method="GET"):
+              request = urllib.request.Request(address, method=method, headers={
+                  "Authorization": "Bearer " + os.environ["GH_TOKEN"], "Accept": "application/vnd.github+json"})
+              return urllib.request.urlopen(request, timeout=30).read()
+
+          on_server = set(re.findall(r"sha256:[0-9a-f]{64}", os.environ["ON_SERVER"]))
+          if not on_server:
+              sys.exit("the server named no image: nothing is deleted")
+          versions, page = [], 1
+          while found := json.loads(ask(f"{base}?per_page=100&page={page}")):
+              versions += found
+              page += 1
+          versions.sort(key=lambda one: one["created_at"], reverse=True)
+          commits = 0
+          for one in versions:
+              tags = one["metadata"]["container"]["tags"]
+              # Without a name: it may be a part of a kept image, so it stays.
+              if not tags or one["name"] in on_server or not all(re.fullmatch(r"[0-9a-f]{12}(-[0-9a-f]{8})?", tag) for tag in tags):
+                  continue
+              commits += 1
+              if commits > 10:
+                  ask(f"{base}/{one['id']}", "DELETE")
+                  print("deleted", ", ".join(tags))
