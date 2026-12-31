@@ -8,9 +8,7 @@ are two versions, because the products move one by one from the cluster to Just 
 | `@v1` | in the cluster | [README of v1](https://github.com/TurtleByte-IN/ci/blob/v1/README.md) |
 | `@v2` | under Just Dashboard | this page |
 
-**The tag `v2` does not exist yet.** It is made after the first real deploy with this version.
-
-`v1` is a tag; nothing on the main branch changes it. A product changes to `@v2` in the same step
+Both are tags; nothing on the main branch changes them. A product changes to `@v2` in the same step
 in which its name is handed over. With the wrong version the new build reaches a copy that nobody
 visits: `@v2` is red then, **`@v1` can be green**.
 
@@ -104,7 +102,7 @@ some minutes.
 
 Without `check-url` and without `no-visitors: true` the job stops before it builds.
 
-## When it is red
+## When a deploy fails
 
 | The log says | What is the case |
 |---|---|
